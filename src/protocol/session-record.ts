@@ -90,17 +90,12 @@ export class SessionRecord {
   }
 
   closeSession(session: SessionEntry) {
-    if (this.isClosed(session)) {
-      console.warn('Session already closed', session)
-      return
-    }
+    // Sem log: era fluxo normal, e o `session` impresso junto levava root/chain keys para o log.
+    if (this.isClosed(session)) return
     session.indexInfo.closed = Date.now()
   }
 
   openSession(session: SessionEntry) {
-    if (!this.isClosed(session)) {
-      console.warn('Session already open')
-    }
     session.indexInfo.closed = -1
   }
 

@@ -150,7 +150,74 @@ export function verifySignature(pubKey: Uint8Array, msg: Uint8Array, sig: Uint8A
     throw new Error('Invalid signature')
   }
 
-  return curveJs.verify(scrubbed, msg, sig)
+  try {
+    return nodeCrypto.verify(null, msg, ed25519KeyFromMontgomery(scrubbed, sig[63] & 0x80), stripSignBit(sig))
+  } catch {
+    // Runtime sem Ed25519 no OpenSSL, ou chave que não decodifica como ponto: o
+    // caminho em JS decide (e devolve false para ponto inválido, como antes).
+    return curveJs.verify(scrubbed, msg, sig)
+  }
+}
+
+// --- XEdDSA verify nativo -------------------------------------------------------
+//
+// O curve25519-js verifica em JS puro: ~2 ms por chamada, bloqueando o event loop,
+// e isto roda a cada mensagem de grupo recebida (SenderKeyMessage) e a cada prekey
+// assinada. O acordo de chave já era nativo (~0,04 ms). Aqui fazemos a mesma conta
+// do curve25519-js (curve25519_sign_open) e entregamos o Ed25519 ao OpenSSL:
+//   1. y_edwards = (u - 1) / (u + 1) mod p   (convertPublicKey)
+//   2. o bit de sinal de x vem do bit alto do último byte da assinatura
+//   3. esse bit é limpo da assinatura antes do Ed25519 padrão
+// Única diferença: o OpenSSL rejeita S >= L (assinatura maleável), que o TweetNaCl
+// aceitava. Assinatura legítima sempre tem S reduzido, então só o forjado muda.
+
+const P25519 = (1n << 255n) - 19n
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex')
+const MAX_CACHED_KEYS = 1024
+const edKeyCache = new Map<string, nodeCrypto.KeyObject>()
+
+function modPow(base: bigint, exp: bigint): bigint {
+  let result = 1n
+  base %= P25519
+  while (exp > 0n) {
+    if (exp & 1n) result = (result * base) % P25519
+    base = (base * base) % P25519
+    exp >>= 1n
+  }
+  return result
+}
+
+function ed25519KeyFromMontgomery(montgomery: Buffer, signBit: number): nodeCrypto.KeyObject {
+  const cacheKey = montgomery.toString('hex') + (signBit ? '1' : '0')
+  const cached = edKeyCache.get(cacheKey)
+  if (cached) return cached
+
+  // unpack25519 ignora o bit 255; o resto da aritmética é mod p.
+  let u = 0n
+  for (let i = 31; i >= 0; i--) u = (u << 8n) | BigInt(montgomery[i])
+  u &= (1n << 255n) - 1n
+
+  // Inverso por Fermat; u + 1 ≡ 0 dá inverso 0, igual ao inv25519 do TweetNaCl.
+  const y = (((u - 1n + P25519) % P25519) * modPow(u + 1n, P25519 - 2n)) % P25519
+
+  const ed = Buffer.alloc(32)
+  let rest = y
+  for (let i = 0; i < 32; i++) {
+    ed[i] = Number(rest & 0xffn)
+    rest >>= 8n
+  }
+  ed[31] |= signBit
+
+  const key = nodeCrypto.createPublicKey({ key: Buffer.concat([ED25519_SPKI_PREFIX, ed]), format: 'der', type: 'spki' })
+  if (edKeyCache.size >= MAX_CACHED_KEYS) edKeyCache.delete(edKeyCache.keys().next().value as string)
+  edKeyCache.set(cacheKey, key)
+  return key
+}
+
+function stripSignBit(sig: Uint8Array): Buffer {
+  const out = Buffer.from(sig)
+  out[63] &= 0x7f
+  return out
 }
 
 const curve = {

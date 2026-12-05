@@ -165,11 +165,11 @@ export class SessionCipher {
         errs.push(e as Error)
       }
     }
-    console.error('Failed to decrypt message with any known session...')
-    for (const e of errs) {
-      console.error('Session error:' + e, (e as Error).stack)
-    }
-    throw new SessionError('No matching sessions found for message')
+    // As causas vão no próprio erro (quem chama já registra) — antes saíam em console.error
+    // com stack, duplicando cada falha no log de erro de produção.
+    const error = new SessionError('No matching sessions found for message') as SessionError & { causes?: string[] }
+    error.causes = errs.map((e) => e.message)
+    throw error
   }
 
   async decryptWhisperMessage(data: Buffer): Promise<Buffer> {
